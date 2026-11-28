@@ -19,6 +19,11 @@ from .model import (
     extract_batch_subgraphs,
     normalize_edge_status_dict,
 )
+from .model_gatv2 import (
+    SEALGatv2Model,
+    SEALGatv2Predictor,
+    predict_edges as predict_edges_gatv2,
+)
 
 __all__ = [
     "STATUS_CLEAR",
@@ -28,7 +33,10 @@ __all__ = [
     "EDGE_FEATURE_DIM",
     "SEALModel",
     "SEALPredictor",
+    "SEALGatv2Model",
+    "SEALGatv2Predictor",
     "predict_edges",
+    "predict_edges_gatv2",
     "compute_drnl",
     "prepare_spatial_graph",
     "load_canonical_network",

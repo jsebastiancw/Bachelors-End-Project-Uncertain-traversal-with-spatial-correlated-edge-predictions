@@ -1,6 +1,6 @@
 """
 seal/train_seal.py
-Deliverable 1: Standalone Supervised Teacher-Student Training Script for SEAL.
+Deliverable 1: Standalone Supervised Teacher-Student Training Script for SEAL & GATv2.
 
 Generates diverse procedural spatial graphs (sparse, dense, multidistrict) via
 `graph/graph_builder.py` and correlated Gaussian Process disaster fields
@@ -9,8 +9,10 @@ Generates diverse procedural spatial graphs (sparse, dense, multidistrict) via
 
 Simulates partial observability by randomly masking 40%-90% of edges as Unknown
 and revealing the remaining 10%-60% as ground-truth Clear/Blocked.
-Trains SEAL jointly against continuous GP teacher probabilities q_e^{GP} (MSE + KL)
-and binary realizations B_e (BCE), logging verbose epoch-by-epoch diagnostics.
+Trains either `SEALModel` (`--model_type seal`, GINEConv) or `SEALGatv2Model`
+(`--model_type gatv2`, GATv2Conv) on the exact same inductive input pipeline and
+teacher-student objective (MSE + KL against continuous GP probabilities q_e^{GP}
+and BCE against binary realizations B_e), logging epoch-by-epoch diagnostics.
 """
 
 import os
@@ -20,7 +22,7 @@ import time
 import math
 import random
 import argparse
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -52,6 +54,7 @@ from seal.model import (
     _GraphExtractionCache,
     extract_enclosing_subgraph,
 )
+from seal.model_gatv2 import SEALGatv2Model
 
 
 def set_all_seeds(seed: int = 42):
@@ -79,7 +82,7 @@ def generate_masked_scenario_subgraphs(
     k_hop: int = 2,
     mask_ratios: Tuple[float, ...] = (0.40, 0.60, 0.75, 0.90),
     max_targets_per_mask: int = 48,
-    max_sub_nodes: int = 150,
+    max_sub_nodes: Optional[int] = 150,
 ) -> List[Data]:
     """
     Applies a GP disaster scenario to `G_base`, samples a valid binary realization B_e,
@@ -170,7 +173,7 @@ def build_procedural_dataset(
     k_hop: int = 2,
     seed: int = 42,
     desc: str = "Train",
-    max_sub_nodes: int = 150,
+    max_sub_nodes: Optional[int] = 150,
 ) -> List[Data]:
     """
     Builds a diverse dataset of enclosing subgraphs across procedural graph regimes
@@ -219,7 +222,7 @@ def build_procedural_dataset(
 
 @torch.no_grad()
 def evaluate_loader(
-    model: SEALModel,
+    model: Union[SEALModel, SEALGatv2Model],
     loader: DataLoader,
     device: torch.device,
     bce_weight: float = 0.35,
@@ -296,6 +299,40 @@ def evaluate_loader(
     }
 
 
+def _build_model(
+    model_type: str,
+    hidden_dim: int = 64,
+    num_layers: int = 3,
+    sortpool_k: int = 16,
+    heads: int = 4,
+    dropout: float = 0.1,
+    attn_dropout: float = 0.1,
+) -> Union[SEALModel, SEALGatv2Model]:
+    m_type = model_type.strip().lower()
+    if m_type == "seal":
+        return SEALModel(
+            node_in_dim=NODE_FEATURE_DIM,
+            edge_in_dim=EDGE_FEATURE_DIM,
+            hidden_dim=hidden_dim,
+            num_layers=num_layers,
+            sortpool_k=sortpool_k,
+            dropout=dropout,
+        )
+    elif m_type == "gatv2":
+        return SEALGatv2Model(
+            node_in_dim=NODE_FEATURE_DIM,
+            edge_in_dim=EDGE_FEATURE_DIM,
+            hidden_dim=hidden_dim,
+            num_layers=num_layers,
+            heads=heads,
+            sortpool_k=sortpool_k,
+            dropout=dropout,
+            attn_dropout=attn_dropout,
+        )
+    else:
+        raise ValueError(f"Unsupported model_type '{model_type}'. Expected 'seal' or 'gatv2'.")
+
+
 def train_seal(
     epochs: int = 25,
     num_train_graphs: int = 36,
@@ -312,61 +349,102 @@ def train_seal(
     checkpoint_path: str = None,
     metrics_path: str = None,
     device=None,
-    max_sub_nodes: int = 150,
+    max_sub_nodes: Optional[int] = 150,
     return_summary: bool = False,
+    model_type: str = "seal",
+    heads: int = 4,
+    attn_dropout: float = 0.1,
 ):
+    model_type = model_type.strip().lower()
+    if model_type not in ("seal", "gatv2"):
+        raise ValueError(f"model_type must be 'seal' or 'gatv2', got '{model_type}'.")
+
     set_all_seeds(seed)
     if device is None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     else:
         device = torch.device(device)
 
+    eff_max_nodes = max_sub_nodes if (max_sub_nodes is not None and max_sub_nodes > 0) else None
+
     if save_dir is None:
         save_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "checkpoints")
     os.makedirs(save_dir, exist_ok=True)
-    best_ckpt_path = checkpoint_path if checkpoint_path is not None else os.path.join(save_dir, "best_seal_model.pt")
-    metrics_json_path = metrics_path if metrics_path is not None else os.path.join(save_dir, "training_metrics.json")
+    best_ckpt_path = (
+        checkpoint_path
+        if checkpoint_path is not None
+        else os.path.join(save_dir, f"best_{model_type}_k{k_hop}.pt")
+    )
+    metrics_json_path = (
+        metrics_path
+        if metrics_path is not None
+        else os.path.join(save_dir, f"training_metrics_{model_type}_k{k_hop}.json")
+    )
     os.makedirs(os.path.dirname(os.path.abspath(best_ckpt_path)), exist_ok=True)
     os.makedirs(os.path.dirname(os.path.abspath(metrics_json_path)), exist_ok=True)
 
+    if device.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats(device)
+
     train_wall_start = time.perf_counter()
 
-    print("=" * 96)
-    print(f"STANDALONE INDUCTIVE SEAL SPATIAL PREDICTION MODULE — TEACHER-STUDENT TRAINING (k_hop={k_hop})")
-    print("=" * 96)
+    arch_desc = (
+        f"Inductive GINEConv ({num_layers} layers, hidden={hidden_dim}) + SortPooling (k={sortpool_k})"
+        if model_type == "seal"
+        else (
+            f"Inductive Edge-Aware GATv2Conv ({num_layers} layers, hidden={hidden_dim}, "
+            f"heads={heads}, head_dim={hidden_dim // heads}, attn_drop={attn_dropout}) + SortPooling (k={sortpool_k})"
+        )
+    )
+
+    print("=" * 102)
+    print(
+        f"STANDALONE INDUCTIVE {model_type.upper()} SPATIAL PREDICTION MODULE — "
+        f"TEACHER-STUDENT TRAINING (k_hop={k_hop})"
+    )
+    print("=" * 102)
     print(f"Device              : {device} ({torch.cuda.get_device_name(0) if device.type == 'cuda' else 'CPU'})")
-    print(f"Architecture        : Inductive GINEConv ({num_layers} layers, hidden={hidden_dim}) + SortPooling (k={sortpool_k})")
-    print(f"Subgraph Config     : k_hop={k_hop} | max_nodes_per_subgraph={max_sub_nodes if max_sub_nodes else 'Unbounded'}")
+    print(f"Model Type          : {model_type}")
+    print(f"Architecture        : {arch_desc}")
+    print(f"Subgraph Config     : k_hop={k_hop} | max_nodes_per_subgraph={eff_max_nodes if eff_max_nodes else 'Unbounded'}")
     print(f"Node / Edge Dim     : X={NODE_FEATURE_DIM} (DRNL + 2D Coords + Rel. Midpoint + Cluster + Multi-Scale IDW) | E={EDGE_FEATURE_DIM}")
     print(f"Observability Mask  : 40% - 90% edges masked as Unknown; 10% - 60% revealed as Clear/Blocked")
     print(f"Supervision Targets : Continuous GP Posterior q_e^GP (MSE + KL) + Realized Binary B_e (BCE)")
-    print("-" * 96)
+    print("-" * 102)
 
     train_data = build_procedural_dataset(
-        num_graphs=num_train_graphs, k_hop=k_hop, seed=seed, desc="Train", max_sub_nodes=max_sub_nodes
+        num_graphs=num_train_graphs, k_hop=k_hop, seed=seed, desc="Train", max_sub_nodes=eff_max_nodes
     )
     val_data = build_procedural_dataset(
-        num_graphs=num_val_graphs, k_hop=k_hop, seed=seed + 1000, desc="Val", max_sub_nodes=max_sub_nodes
+        num_graphs=num_val_graphs, k_hop=k_hop, seed=seed + 1000, desc="Val", max_sub_nodes=eff_max_nodes
     )
 
-    train_loader = DataLoader(train_data, batch_size=batch_size, shuffle=True)
-    val_loader = DataLoader(val_data, batch_size=batch_size, shuffle=False)
+    # Re-seed torch RNG before model init & DataLoader so model init parameter count never alters data order
+    torch.manual_seed(seed + 2000)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed + 2000)
 
-    model = SEALModel(
-        node_in_dim=NODE_FEATURE_DIM,
-        edge_in_dim=EDGE_FEATURE_DIM,
+    model = _build_model(
+        model_type=model_type,
         hidden_dim=hidden_dim,
         num_layers=num_layers,
         sortpool_k=sortpool_k,
+        heads=heads,
         dropout=0.1,
+        attn_dropout=attn_dropout,
     ).to(device)
+
+    loader_gen = torch.Generator()
+    loader_gen.manual_seed(seed + 3000)
+    train_loader = DataLoader(train_data, batch_size=batch_size, shuffle=True, generator=loader_gen)
+    val_loader = DataLoader(val_data, batch_size=batch_size, shuffle=False)
 
     num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"Trainable Parameters: {num_params:,} | Train Subgraphs: {len(train_data):,} | Val Subgraphs: {len(val_data):,}")
-    print("-" * 96)
+    print("-" * 102)
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=lr * 0.05)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs), eta_min=lr * 0.05)
 
     bce_weight = 0.35
     mse_weight = 0.45
@@ -375,6 +453,20 @@ def train_seal(
     best_val_mse = float("inf")
     best_epoch = 0
     history = []
+
+    model_config = {
+        "model_type": model_type,
+        "node_in_dim": NODE_FEATURE_DIM,
+        "edge_in_dim": EDGE_FEATURE_DIM,
+        "hidden_dim": hidden_dim,
+        "num_layers": num_layers,
+        "sortpool_k": sortpool_k,
+        "k_hop": k_hop,
+        "dropout": 0.1,
+    }
+    if model_type == "gatv2":
+        model_config["heads"] = heads
+        model_config["attn_dropout"] = attn_dropout
 
     header = (
         f"{'Epoch':>5} | {'TrBCE':>7} {'TrMSE':>7} {'TrKL':>7} | "
@@ -406,9 +498,6 @@ def train_seal(
             y_bin = batch.y_bin.view(-1)
             bsz = y_prob.size(0)
 
-            # Teacher-Student Hybrid Loss:
-            #   1. MSE(q_hat_e, q_e^GP) + KL(Bern(q_e^GP) || Bern(q_hat_e)) against true GP field
-            #   2. BCE(q_hat_e, B_e) against binary road realizations
             loss_bce = F.binary_cross_entropy_with_logits(logits, y_bin)
             loss_mse = F.mse_loss(preds, y_prob)
             loss_kl = compute_bernoulli_kl(preds, y_prob)
@@ -447,18 +536,12 @@ def train_seal(
             torch.save(
                 {
                     "epoch": epoch,
+                    "model_type": model_type,
+                    "trainable_params": num_params,
                     "model_state_dict": model.state_dict(),
                     "optimizer_state_dict": optimizer.state_dict(),
                     "val_metrics": val_metrics,
-                    "config": {
-                        "node_in_dim": NODE_FEATURE_DIM,
-                        "edge_in_dim": EDGE_FEATURE_DIM,
-                        "hidden_dim": hidden_dim,
-                        "num_layers": num_layers,
-                        "sortpool_k": sortpool_k,
-                        "k_hop": k_hop,
-                        "dropout": 0.1,
-                    },
+                    "config": model_config,
                 },
                 best_ckpt_path,
             )
@@ -475,7 +558,7 @@ def train_seal(
             "val_roc_auc": val_metrics["roc_auc"],
             "val_ap": val_metrics["ap"],
             "val_batch_latency_ms": val_metrics["batch_latency_ms"],
-            "train_batch_latency_ms": float(np.mean(batch_times_ms)),
+            "train_batch_latency_ms": float(np.mean(batch_times_ms)) if batch_times_ms else 0.0,
         }
         history.append(epoch_record)
 
@@ -487,11 +570,30 @@ def train_seal(
         )
 
     train_wall_time_sec = time.perf_counter() - train_wall_start
+    peak_gpu_mem_mb = (
+        float(torch.cuda.max_memory_allocated(device) / (1024.0 ** 2))
+        if (device.type == "cuda" and torch.cuda.is_available())
+        else 0.0
+    )
+
+    # Persist total training wall-clock time & peak VRAM into checkpoint metadata
+    if os.path.exists(best_ckpt_path):
+        ckpt_obj = torch.load(best_ckpt_path, map_location="cpu", weights_only=False)
+        if isinstance(ckpt_obj, dict):
+            ckpt_obj["train_wall_time_sec"] = train_wall_time_sec
+            ckpt_obj["train_peak_gpu_mem_mb"] = peak_gpu_mem_mb
+            torch.save(ckpt_obj, best_ckpt_path)
+
     summary_payload = {
+        "model_type": model_type,
         "k_hop": k_hop,
+        "trainable_params": num_params,
+        "heads": heads if model_type == "gatv2" else None,
+        "attn_dropout": attn_dropout if model_type == "gatv2" else None,
         "best_epoch": best_epoch,
         "best_val_mse": best_val_mse,
         "train_wall_time_sec": train_wall_time_sec,
+        "train_peak_gpu_mem_mb": peak_gpu_mem_mb,
         "best_checkpoint_path": best_ckpt_path,
         "history": history,
     }
@@ -501,8 +603,9 @@ def train_seal(
 
     print("-" * len(header))
     print(
-        f"Training Complete! Best Val GP MSE: {best_val_mse:.4f} (Epoch {best_epoch}) | "
-        f"Wall-Clock Time: {train_wall_time_sec:.2f}s"
+        f"Training Complete [{model_type.upper()}, k={k_hop}]! "
+        f"Best Val GP MSE: {best_val_mse:.4f} (Epoch {best_epoch}) | "
+        f"Wall-Clock Time: {train_wall_time_sec:.2f}s | Peak GPU Mem: {peak_gpu_mem_mb:.2f} MB"
     )
     print(f"Saved Best Weights : {best_ckpt_path}")
     print(f"Saved Metrics Log  : {metrics_json_path}")
@@ -512,17 +615,117 @@ def train_seal(
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Standalone SEAL Spatial Blockage Predictor Training")
-    parser.add_argument("--epochs", type=int, default=25, help="Number of training epochs")
-    parser.add_argument("--train-graphs", type=int, default=36, help="Number of procedural training graphs")
-    parser.add_argument("--val-graphs", type=int, default=12, help="Number of procedural validation graphs")
-    parser.add_argument("--batch-size", type=int, default=128, help="PyG subgraph batch size")
-    parser.add_argument("--lr", type=float, default=1.5e-3, help="Initial learning rate")
-    parser.add_argument("--hidden-dim", type=int, default=64, help="GINEConv hidden dimension")
-    parser.add_argument("--num-layers", type=int, default=3, help="Number of GINEConv layers")
-    parser.add_argument("--sortpool-k", type=int, default=16, help="SortPooling k nodes")
-    parser.add_argument("--k-hop", type=int, default=2, help="Enclosing subgraph hop radius")
-    parser.add_argument("--seed", type=int, default=42, help="Random seed")
+    parser = argparse.ArgumentParser(description="Standalone SEAL / GATv2 Spatial Blockage Predictor Training")
+    parser.add_argument(
+        "--model_type",
+        "--model-type",
+        dest="model_type",
+        type=str,
+        choices=["seal", "gatv2"],
+        default="seal",
+        help="Backbone architecture to train: 'seal' (GINEConv) or 'gatv2' (GATv2Conv) (default: 'seal')",
+    )
+    parser.add_argument("--epochs", type=int, default=25, help="Number of training epochs (default: 25)")
+    parser.add_argument(
+        "--num_train_graphs",
+        "--train-graphs",
+        dest="train_graphs",
+        type=int,
+        default=36,
+        help="Number of procedural training graphs (default: 36)",
+    )
+    parser.add_argument(
+        "--num_val_graphs",
+        "--val-graphs",
+        dest="val_graphs",
+        type=int,
+        default=12,
+        help="Number of procedural validation graphs (default: 12)",
+    )
+    parser.add_argument(
+        "--batch_size",
+        "--batch-size",
+        dest="batch_size",
+        type=int,
+        default=128,
+        help="PyG subgraph batch size (default: 128)",
+    )
+    parser.add_argument("--lr", type=float, default=1.5e-3, help="Initial learning rate (default: 1.5e-3)")
+    parser.add_argument(
+        "--weight_decay",
+        "--weight-decay",
+        dest="weight_decay",
+        type=float,
+        default=1e-4,
+        help="AdamW weight decay (default: 1e-4)",
+    )
+    parser.add_argument(
+        "--hidden_dim",
+        "--hidden-dim",
+        dest="hidden_dim",
+        type=int,
+        default=64,
+        help="Latent hidden dimension (default: 64)",
+    )
+    parser.add_argument(
+        "--num_layers",
+        "--num-layers",
+        dest="num_layers",
+        type=int,
+        default=3,
+        help="Number of GNN message-passing layers (default: 3)",
+    )
+    parser.add_argument(
+        "--sortpool_k",
+        "--sortpool-k",
+        dest="sortpool_k",
+        type=int,
+        default=16,
+        help="SortPooling k nodes (default: 16)",
+    )
+    parser.add_argument(
+        "--heads",
+        type=int,
+        default=4,
+        help="Number of multi-head attention heads for gatv2 (default: 4; must divide hidden_dim)",
+    )
+    parser.add_argument(
+        "--attn_dropout",
+        "--attn-dropout",
+        dest="attn_dropout",
+        type=float,
+        default=0.1,
+        help="Attention coefficient dropout for gatv2 (default: 0.1)",
+    )
+    parser.add_argument(
+        "--k_hop",
+        "--k-hop",
+        dest="k_hop",
+        type=int,
+        default=2,
+        help="Enclosing subgraph hop radius (default: 2)",
+    )
+    parser.add_argument(
+        "--max_nodes_per_subgraph",
+        "--max-nodes-per-subgraph",
+        dest="max_nodes_per_subgraph",
+        type=int,
+        default=150,
+        help="Maximum nodes per enclosing subgraph (default: 150; <=0 for unbounded)",
+    )
+    parser.add_argument(
+        "--checkpoint",
+        type=str,
+        default=None,
+        help="Optional explicit checkpoint output path (defaults to seal/checkpoints/best_{model_type}_k{k_hop}.pt)",
+    )
+    parser.add_argument("--seed", type=int, default=42, help="Random seed (default: 42)")
+    parser.add_argument(
+        "--device",
+        type=str,
+        default=None,
+        help="Compute device ('cuda', 'cpu', or None for auto-detect)",
+    )
     return parser.parse_args()
 
 
@@ -534,9 +737,16 @@ if __name__ == "__main__":
         num_val_graphs=args.val_graphs,
         batch_size=args.batch_size,
         lr=args.lr,
+        weight_decay=args.weight_decay,
         hidden_dim=args.hidden_dim,
         num_layers=args.num_layers,
         sortpool_k=args.sortpool_k,
         k_hop=args.k_hop,
         seed=args.seed,
+        checkpoint_path=args.checkpoint,
+        device=args.device,
+        max_sub_nodes=args.max_nodes_per_subgraph,
+        model_type=args.model_type,
+        heads=args.heads,
+        attn_dropout=args.attn_dropout,
     )
