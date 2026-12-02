@@ -169,8 +169,8 @@ def visualize_spatial_network(G, title="Spatial Network Visualization", od_pairs
 if __name__ == "__main__":
     from gaussian_disaster_simulator import set_disaster_type, sample_gp_disaster_realization
 
-    generator = SpatialGraphGenerator(n_nodes=50, d_min=0.05)
-    G_multi, _ = generator.build_graph(regime='multidistrict', C=6)
+    generator = SpatialGraphGenerator(n_nodes=60, d_min=0.05)
+    G_multi, _ = generator.build_graph(regime='multidistrict', C=4)
     pos = nx.get_node_attributes(G_multi, 'pos')
     center = np.array([0.5, 0.5])
 

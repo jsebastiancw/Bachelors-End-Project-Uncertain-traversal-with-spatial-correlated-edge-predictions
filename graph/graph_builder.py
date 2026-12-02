@@ -5,7 +5,7 @@ Procedural Spatial Graph Generator for DRL under Canadian Traveller Problem (CTP
 
 import numpy as np
 import networkx as nx
-from scipy.spatial import distance_matrix
+from scipy.spatial import Delaunay, distance_matrix
 import torch
 from torch_geometric.data import Data
 
@@ -258,7 +258,8 @@ class SpatialGraphGenerator:
 
     def _draw_edges(self, pos, cluster_ids, regime, params):
         """
-        Calculates physical lengths and draws edges via Bernoulli trials based on Beta distributions.
+        Calculates physical lengths and draws planar candidate edges from a Delaunay
+        triangulation, then thins them via length cutoffs and Beta-Bernoulli trials.
         Constructs the complete road graph G_n = (V, E_n) prior to OD assignment.
         """
         dist_mat = distance_matrix(pos, pos)
@@ -272,34 +273,62 @@ class SpatialGraphGenerator:
                        origin_agent_idx=None,
                        destination_agent_idx=None,
                        cluster_id=int(cluster_ids[i]))
+
+        # Extract unique planar candidate edges from Delaunay triangulation
+        if self.N >= 3:
+            tri = Delaunay(pos)
+            candidate_edges = set()
+            for simplex in tri.simplices:
+                for a, b in ((0, 1), (1, 2), (2, 0)):
+                    u, v = int(simplex[a]), int(simplex[b])
+                    candidate_edges.add((u, v) if u < v else (v, u))
+        else:
+            candidate_edges = [(i, j) for i in range(self.N) for j in range(i + 1, self.N)]
+
+        # Build the full weighted Delaunay graph to extract the Euclidean MST backbone.
+        # Since EMST is always a subgraph of the Delaunay triangulation, including it
+        # guarantees connectivity while preserving strict planarity (Barthélemy, 2011).
+        G_delaunay = nx.Graph()
+        G_delaunay.add_nodes_from(range(self.N))
+        for i, j in candidate_edges:
+            G_delaunay.add_edge(i, j, weight=float(dist_mat[i, j]))
+        mst_edges = {
+            (u, v) if u < v else (v, u)
+            for u, v in nx.minimum_spanning_edges(G_delaunay, weight="weight", data=False)
+        }
             
-        for i in range(self.N):
-            for j in range(i + 1, self.N):
-                w_e = dist_mat[i, j]
+        for i, j in candidate_edges:
+            w_e = dist_mat[i, j]
+            
+            # Retrieve regime-specific thresholds and Beta parameters
+            if regime in ['sparse', 'dense']:
+                l_max = params['l_max']
+                alpha, beta = params['alpha'], params['beta']
+                v_e = params['v_e']
+                is_highway = 1 if regime == 'sparse' else 0
+            else: # Multi-district (SBM + RGG)
+                if cluster_ids[i] == cluster_ids[j]:
+                    l_max, alpha, beta, v_e = params['r_s'], params['alpha_local'], params['beta'], params['v_local']
+                    is_highway = 0
+                else:
+                    l_max, alpha, beta, v_e = params['r_d'], params['alpha_highway'], params['beta'], params['v_highway']
+                    is_highway = 1
+
+            # Always include EMST backbone edges to guarantee connectivity
+            if (i, j) in mst_edges:
+                c_e = w_e / v_e
+                G.add_edge(i, j, length=w_e, travel_time=c_e, is_highway=is_highway)
+                continue
+            
+            # Deterministic length cutoff
+            if w_e > l_max:
+                continue
                 
-                # Retrieve regime-specific thresholds and Beta parameters
-                if regime in ['sparse', 'dense']:
-                    l_max = params['l_max']
-                    alpha, beta = params['alpha'], params['beta']
-                    v_e = params['v_e']
-                    is_highway = 1 if regime == 'sparse' else 0
-                else: # Multi-district (SBM + RGG)
-                    if cluster_ids[i] == cluster_ids[j]:
-                        l_max, alpha, beta, v_e = params['r_s'], params['alpha_local'], params['beta'], params['v_local']
-                        is_highway = 0
-                    else:
-                        l_max, alpha, beta, v_e = params['r_d'], params['alpha_highway'], params['beta'], params['v_highway']
-                        is_highway = 1
-                
-                # Deterministic length cutoff
-                if w_e > l_max:
-                    continue
-                    
-                # Stochastic existence via Beta-Bernoulli draw
-                p_e = np.random.beta(alpha, beta)
-                if np.random.rand() < p_e:
-                    c_e = w_e / v_e # Physical travel cost (Barthélemy, 2011)
-                    G.add_edge(i, j, length=w_e, travel_time=c_e, is_highway=is_highway)
+            # Stochastic existence via Beta-Bernoulli draw
+            p_e = np.random.beta(alpha, beta)
+            if np.random.rand() < p_e:
+                c_e = w_e / v_e # Physical travel cost (Barthélemy, 2011)
+                G.add_edge(i, j, length=w_e, travel_time=c_e, is_highway=is_highway)
                     
         return G
 
