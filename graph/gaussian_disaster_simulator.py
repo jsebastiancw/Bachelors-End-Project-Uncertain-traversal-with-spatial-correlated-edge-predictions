@@ -1133,7 +1133,7 @@ if __name__ == "__main__":
     from graph_builder import SpatialGraphGenerator, sample_od_pairs
 
     # 1. Build a single base multi-district spatial network
-    builder = SpatialGraphGenerator(n_nodes=50, d_min=0.04)
+    builder = SpatialGraphGenerator(n_nodes=80, d_min=0.04)
     G_base, _ = builder.build_graph(regime='multidistrict', C=5)
 
     # 2. Sample fresh 1-agent OD pairs across multiple disaster realizations on the same base graph
@@ -1168,7 +1168,7 @@ if __name__ == "__main__":
             G_multi,
             disaster_type='earthquake',
             num_epicenters=1,
-            safe_y=-3.0,
+            safe_y=-2.0,
             seed=42 + num_agents,
         )
         G_offline, blocked_edges = sample_gp_disaster_realization(G_multi, od_pairs=od_k)
