@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Any, Dict, List, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -175,10 +175,11 @@ def build_table1_sevac(
                 tr_m, _ = _mean_std(cell["train_wall_time_sec"])
 
                 conv_vals = [
-                    conv_lookup.get((str(n), str(dis)), np.nan)
+                    conv_lookup[(str(n), str(dis))]
                     for n in cell["network_name"].unique()
+                    if (str(n), str(dis)) in conv_lookup
                 ]
-                conv_ep_mean = float(np.nanmean(conv_vals)) if conv_vals else np.nan
+                conv_ep_mean = float(np.mean(conv_vals)) if conv_vals else np.nan
 
                 rows.append({
                     "topology_or_network": grp_name,
@@ -196,7 +197,7 @@ def build_table1_sevac(
                     "competitive_ratio_mean": round(cr_m, 4),
                     "competitive_ratio_std": round(cr_s, 4),
                     "competitive_ratio_pm": _fmt_pm(cr_m, cr_s, 3),
-                    "convergence_ep_80pct": round(conv_ep_mean, 1),
+                    "convergence_ep_80pct": round(conv_ep_mean, 1) if not np.isnan(conv_ep_mean) else np.nan,
                     "decision_latency_ms_mean": round(lat_m, 4),
                     "decision_latency_ms_std": round(lat_s, 4),
                     "latency_per_step_ms_mean": round(step_lat_m, 5),
@@ -206,16 +207,27 @@ def build_table1_sevac(
     return pd.DataFrame(rows)
 
 
-def build_table2_marvel(inst_df: pd.DataFrame) -> pd.DataFrame:
+def build_table2_marvel(
+    inst_df: pd.DataFrame,
+    marvel_curves_df: Optional[pd.DataFrame] = None,
+) -> pd.DataFrame:
     """
     Table 2 (MARVEL Performance, K=2): Breakdown by topology / canonical network x
     disaster type x budget T, reporting weighted team SOTA, individual agent SOTA
     (high-priority Agent 1 vs. exploratory Agent 2), start/end entropy H(G), entropy
-    reduction Delta H, fleet cost, team makespan, steps, and runtime.
+    reduction Delta H, fleet cost, team makespan, online expert cross-entropy loss,
+    steps, and runtime.
     """
     sub = inst_df[inst_df["algorithm"] == "MARVEL"].copy()
     if sub.empty:
         return pd.DataFrame()
+
+    ce_loss_lookup: Dict[tuple[str, str], tuple[float, float]] = {}
+    if marvel_curves_df is not None and not marvel_curves_df.empty and "total_loss" in marvel_curves_df.columns:
+        for (net, dis), grp in marvel_curves_df.groupby(["network_name", "disaster_type"]):
+            mean_ce = float(grp["total_loss"].mean())
+            final_ce = float(grp.sort_values("episode")["total_loss"].tail(5).mean())
+            ce_loss_lookup[(str(net), str(dis))] = (mean_ce, final_ce)
 
     rows: List[Dict[str, Any]] = []
     present_groups = [g for g in GROUP_ORDER if g in set(sub["topology_group"])]
@@ -246,6 +258,19 @@ def build_table2_marvel(inst_df: pd.DataFrame) -> pd.DataFrame:
                 lat_m, _ = _mean_std(cell["decision_latency_ms"])
                 tr_m, _ = _mean_std(cell["train_wall_time_sec"])
 
+                ce_means = [
+                    ce_loss_lookup[(str(n), str(dis))][0]
+                    for n in cell["network_name"].unique()
+                    if (str(n), str(dis)) in ce_loss_lookup
+                ]
+                ce_finals = [
+                    ce_loss_lookup[(str(n), str(dis))][1]
+                    for n in cell["network_name"].unique()
+                    if (str(n), str(dis)) in ce_loss_lookup
+                ]
+                ce_mean_val = float(np.mean(ce_means)) if ce_means else np.nan
+                ce_final_val = float(np.mean(ce_finals)) if ce_finals else np.nan
+
                 rows.append({
                     "topology_or_network": grp_name,
                     "disaster_type": dis,
@@ -272,6 +297,8 @@ def build_table2_marvel(inst_df: pd.DataFrame) -> pd.DataFrame:
                     "agent2_travel_time_mean": round(t2_m, 4),
                     "agent1_competitive_ratio_mean": round(cr_m, 4),
                     "agent1_competitive_ratio_std": round(cr_s, 4),
+                    "online_expert_ce_loss_mean": round(ce_mean_val, 5) if not np.isnan(ce_mean_val) else np.nan,
+                    "online_expert_ce_loss_final": round(ce_final_val, 5) if not np.isnan(ce_final_val) else np.nan,
                     "joint_goal_completion_rate": round(goal_m, 4),
                     "avg_decision_rounds": round(st_m, 2),
                     "decision_latency_ms_mean": round(lat_m, 4),
@@ -448,12 +475,19 @@ def generate_markdown_report(
         dis_rows.append(r_dict)
     dis_pivot_df = pd.DataFrame(dis_rows)
 
+    pred_label = run_metadata.get("predictor") or "none"
+    k_hop_val = run_metadata.get("k_hop", 2)
     md_parts: List[str] = []
-    md_parts.append("# Standalone RL & CTP Baseline Benchmark Report (`predictor=None`)\n")
+    md_parts.append(f"# RL & CTP Routing Benchmark Report (`predictor={pred_label}`)\n")
     md_parts.append(
         "## 1. Experimental Configuration & Non-Modification Compliance\n"
-        f"- **Prediction Mode:** `predictor=None` (No SEAL spatial blockage predictions; uniform static edge passability prior $p_0 = {run_metadata.get('static_prior_prob', 0.85):.2f}$).\n"
-        f"- **Strict Code Isolation:** Zero modifications to `sevac/` or `marvel_modernized/` (verified via `git status`/`git diff`).\n"
+        f"- **Prediction Mode:** `predictor={pred_label}` "
+        + (
+            f"(No spatial predictor; uniform static edge passability prior $p_0 = {run_metadata.get('static_prior_prob', 0.85):.2f}$).\n"
+            if pred_label in ("none", "None")
+            else f"(Local $k={k_hop_val}$-hop belief update conditioned on all observed roads; far-field unobserved prior $p_0 = {run_metadata.get('static_prior_prob', 0.85):.2f}$).\n"
+        )
+        + f"- **Strict Code Isolation:** Zero modifications to `sevac/`, `marvel_modernized/`, `tnpd/`, `seal/`, `graph/`, `networks/`, or `algorithms/`.\n"
         f"- **Networks Evaluated:** `{run_metadata.get('num_networks', 0)}` networks (`{run_metadata.get('num_pairs', 0)}` `(network, disaster_type)` pairs).\n"
         f"- **Train / Held-Out Split:** `{run_metadata.get('num_train_realizations', 0)}` training GP realizations and `{run_metadata.get('num_test_instances', 0)}` unseen held-out GP test realizations per `(network, disaster_type)`, `{run_metadata.get('eval_rollouts', 0)}` Monte Carlo rollouts per `(test_instance, budget)`.\n"
         f"- **Training Schedule:** SEVAC `{run_metadata.get('sevac_episodes', 0)}` episodes (`M={run_metadata.get('sevac_rollouts', 0)}` rollouts/ep); MARVEL ($K=2$, $\\lambda = {run_metadata.get('marvel_weights', [0.7, 0.3])}$) `{run_metadata.get('marvel_episodes', 0)}` episodes.\n"
@@ -621,7 +655,7 @@ def save_all_results_and_reports(
         )
 
     t1_df = build_table1_sevac(inst_df, sevac_curves_df)
-    t2_df = build_table2_marvel(inst_df)
+    t2_df = build_table2_marvel(inst_df, marvel_curves_df)
     t3_df = build_table3_cross_method(inst_df)
 
     for tbl_name, tbl_df in (
@@ -653,8 +687,283 @@ def save_all_results_and_reports(
 
     return {
         "written_files": written_files,
+        "instance_df": inst_df,
+        "sevac_curves_df": sevac_curves_df,
+        "marvel_curves_df": marvel_curves_df,
         "table1": t1_df,
         "table2": t2_df,
         "table3": t3_df,
         "report_path": report_path,
+    }
+
+
+def generate_predictor_comparison_report(
+    base_results_dir: str,
+    predictors_evaluated: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """
+    Aggregates results across `results/rl_experiments/<predictor>/` directories and
+    writes a side-by-side comparison report `results/rl_experiments/predictor_comparison.md`
+    along with `predictor_comparison_summary.csv` and `predictor_comparison_summary.json`.
+    """
+    known_order = ["none", "seal", "gatv2", "tnpd", "gp_oracle"]
+    if predictors_evaluated is not None:
+        cand_preds = [p for p in known_order if p in set(predictors_evaluated)]
+        for p in predictors_evaluated:
+            if p not in cand_preds:
+                cand_preds.append(p)
+    else:
+        cand_preds = [
+            p for p in known_order
+            if os.path.isdir(os.path.join(base_results_dir, p))
+        ]
+
+    inst_frames: List[pd.DataFrame] = []
+    marvel_curve_frames: List[pd.DataFrame] = []
+    sevac_curve_frames: List[pd.DataFrame] = []
+
+    for pred in cand_preds:
+        pred_dir = os.path.join(base_results_dir, pred)
+        inst_csv = os.path.join(pred_dir, "raw_test_instance_means.csv")
+        if os.path.exists(inst_csv):
+            df = pd.read_csv(inst_csv)
+            df["predictor"] = pred
+            inst_frames.append(df)
+        mc_csv = os.path.join(pred_dir, "raw_marvel_training_curves.csv")
+        if os.path.exists(mc_csv):
+            mc_df = pd.read_csv(mc_csv)
+            mc_df["predictor"] = pred
+            marvel_curve_frames.append(mc_df)
+        sc_csv = os.path.join(pred_dir, "raw_sevac_training_curves.csv")
+        if os.path.exists(sc_csv):
+            sc_df = pd.read_csv(sc_csv)
+            sc_df["predictor"] = pred
+            sevac_curve_frames.append(sc_df)
+
+    if not inst_frames:
+        return {"report_path": None, "summary_df": pd.DataFrame()}
+
+    all_inst = pd.concat(inst_frames, ignore_index=True)
+    all_mc = pd.concat(marvel_curve_frames, ignore_index=True) if marvel_curve_frames else pd.DataFrame()
+    all_sc = pd.concat(sevac_curve_frames, ignore_index=True) if sevac_curve_frames else pd.DataFrame()
+
+    active_preds = [p for p in cand_preds if p in set(all_inst["predictor"])]
+
+    summary_rows: List[Dict[str, Any]] = []
+    for pred in active_preds:
+        p_inst = all_inst[all_inst["predictor"] == pred]
+        for alg in ("SEVAC", "MARVEL", "MARVEL_Agent1"):
+            sub = p_inst[p_inst["algorithm"] == alg]
+            if sub.empty:
+                continue
+            sota_m, sota_s = _mean_std(sub["sota_success"])
+            s095, _ = _mean_std(sub[np.isclose(sub["budget_factor"], 0.95)]["sota_success"])
+            s100, _ = _mean_std(sub[np.isclose(sub["budget_factor"], 1.00)]["sota_success"])
+            s105, _ = _mean_std(sub[np.isclose(sub["budget_factor"], 1.05)]["sota_success"])
+            tt_m, _ = _mean_std(sub["travel_time"])
+            rem_m, _ = _mean_std(sub["remaining_budget"])
+            cr_m, cr_s = _mean_std(sub["competitive_ratio"])
+            lat_m, _ = _mean_std(sub["decision_latency_ms"])
+            dh_m, _ = _mean_std(sub["delta_entropy"]) if "delta_entropy" in sub.columns else (np.nan, np.nan)
+            fc_m, _ = _mean_std(sub["fleet_travel_cost"]) if "fleet_travel_cost" in sub.columns else (np.nan, np.nan)
+            mk_m, _ = _mean_std(sub["team_makespan"]) if "team_makespan" in sub.columns else (np.nan, np.nan)
+
+            ce_loss_m = np.nan
+            if alg == "MARVEL" and not all_mc.empty and "total_loss" in all_mc.columns:
+                mc_sub = all_mc[all_mc["predictor"] == pred]
+                if not mc_sub.empty:
+                    ce_loss_m = float(mc_sub["total_loss"].mean())
+
+            conv_ep = np.nan
+            if alg == "SEVAC" and not all_sc.empty and "window_sota_rate" in all_sc.columns:
+                sc_sub = all_sc[all_sc["predictor"] == pred]
+                if not sc_sub.empty:
+                    ep_list = []
+                    for _, grp in sc_sub.groupby(["network_name", "disaster_type"]):
+                        pk = float(grp["window_sota_rate"].max())
+                        hit = grp[grp["window_sota_rate"] >= 0.80 * pk]
+                        ep_list.append(float(hit["episode"].iloc[0]) if not hit.empty else float(len(grp)))
+                    if ep_list:
+                        conv_ep = float(np.mean(ep_list))
+
+            summary_rows.append({
+                "predictor": pred,
+                "algorithm": alg,
+                "sota_prob_mean": round(sota_m, 4),
+                "sota_prob_std": round(sota_s, 4),
+                "sota_prob_pm": _fmt_pm(sota_m, sota_s, 3),
+                "sota_T095": round(s095, 4),
+                "sota_T100": round(s100, 4),
+                "sota_T105": round(s105, 4),
+                "travel_time_mean": round(tt_m, 4),
+                "remaining_budget_mean": round(rem_m, 4),
+                "competitive_ratio_mean": round(cr_m, 4),
+                "competitive_ratio_pm": _fmt_pm(cr_m, cr_s, 3),
+                "delta_entropy_mean": round(dh_m, 4) if not np.isnan(dh_m) else "—",
+                "fleet_cost_mean": round(fc_m, 4) if not np.isnan(fc_m) else "—",
+                "makespan_mean": round(mk_m, 4) if not np.isnan(mk_m) else "—",
+                "expert_ce_loss_mean": round(ce_loss_m, 4) if not np.isnan(ce_loss_m) else "—",
+                "sevac_conv_ep_80pct": round(conv_ep, 1) if not np.isnan(conv_ep) else "—",
+                "decision_latency_ms_mean": round(lat_m, 4),
+            })
+
+    summary_df = pd.DataFrame(summary_rows)
+    csv_out = os.path.join(base_results_dir, "predictor_comparison_summary.csv")
+    json_out = os.path.join(base_results_dir, "predictor_comparison_summary.json")
+    summary_df.to_csv(csv_out, index=False)
+    with open(json_out, "w", encoding="utf-8") as jf:
+        json.dump(summary_rows, jf, indent=2)
+
+    # Build Markdown comparison report
+    md_lines: List[str] = []
+    md_lines.append("# Spatial Predictor Comparison Report across SEVAC & MARVEL\n")
+    md_lines.append(
+        f"**Evaluated Predictors:** `{', '.join(active_preds)}` (evaluated on identical frozen scenario realizations and O–D pairs).\n"
+    )
+
+    sevac_sub = summary_df[summary_df["algorithm"] == "SEVAC"].copy()
+    if not sevac_sub.empty:
+        md_lines.append("## 1. SEVAC Single-Agent Routing by Spatial Predictor\n")
+        md_lines.append(
+            _df_to_markdown_table(
+                sevac_sub,
+                cols=[
+                    "predictor",
+                    "sota_prob_pm",
+                    "sota_T095",
+                    "sota_T100",
+                    "sota_T105",
+                    "travel_time_mean",
+                    "remaining_budget_mean",
+                    "competitive_ratio_pm",
+                    "sevac_conv_ep_80pct",
+                    "decision_latency_ms_mean",
+                ],
+                headers=[
+                    "Predictor",
+                    "SOTA Prob (Mean ± Std)",
+                    "SOTA @ 0.95T",
+                    "SOTA @ 1.00T",
+                    "SOTA @ 1.05T",
+                    "Travel Time",
+                    "Rem. Budget",
+                    "Comp. Ratio",
+                    "80% Conv. Ep",
+                    "Latency (ms)",
+                ],
+            )
+        )
+
+    marvel_sub = summary_df[summary_df["algorithm"] == "MARVEL"].copy()
+    if not marvel_sub.empty:
+        md_lines.append("## 2. MARVEL ($K = 2$) Cooperative Multi-Agent Routing by Spatial Predictor\n")
+        md_lines.append(
+            _df_to_markdown_table(
+                marvel_sub,
+                cols=[
+                    "predictor",
+                    "sota_prob_pm",
+                    "sota_T095",
+                    "sota_T100",
+                    "sota_T105",
+                    "delta_entropy_mean",
+                    "fleet_cost_mean",
+                    "makespan_mean",
+                    "expert_ce_loss_mean",
+                    "decision_latency_ms_mean",
+                ],
+                headers=[
+                    "Predictor",
+                    "Team Weighted SOTA",
+                    "SOTA @ 0.95T",
+                    "SOTA @ 1.00T",
+                    "SOTA @ 1.05T",
+                    "Entropy Red. ΔH",
+                    "Fleet Cost",
+                    "Makespan",
+                    "Expert CE Loss",
+                    "Latency (ms)",
+                ],
+            )
+        )
+
+    # Breakdown by Topology & Disaster Regime
+    for alg_label, alg_key in (("SEVAC", "SEVAC"), ("MARVEL Team", "MARVEL")):
+        alg_inst = all_inst[all_inst["algorithm"] == alg_key]
+        if alg_inst.empty:
+            continue
+        topo_rows = []
+        present_groups = [g for g in GROUP_ORDER if g in set(alg_inst["topology_group"])]
+        for grp in present_groups:
+            row_d: Dict[str, Any] = {"Topology / Network": grp}
+            for pred in active_preds:
+                cell = alg_inst[(alg_inst["topology_group"] == grp) & (alg_inst["predictor"] == pred)]
+                if not cell.empty:
+                    m, _ = _mean_std(cell["sota_success"])
+                    cr, _ = _mean_std(cell["competitive_ratio"])
+                    row_d[pred] = f"{m:.3f} (CR {cr:.2f}x)"
+                else:
+                    row_d[pred] = "—"
+            topo_rows.append(row_d)
+        if topo_rows:
+            t_df = pd.DataFrame(topo_rows)
+            md_lines.append(f"## {alg_label} Breakdown by Topology & Canonical Map\n")
+            t_cols = list(t_df.columns)
+            md_lines.append(_df_to_markdown_table(t_df, t_cols, t_cols))
+
+        dis_rows = []
+        for dis in DISASTER_ORDER:
+            sub_d = alg_inst[alg_inst["disaster_type"] == dis]
+            if sub_d.empty:
+                continue
+            row_d = {"Disaster Regime": dis.capitalize()}
+            for pred in active_preds:
+                cell = sub_d[sub_d["predictor"] == pred]
+                if not cell.empty:
+                    m, _ = _mean_std(cell["sota_success"])
+                    cr, _ = _mean_std(cell["competitive_ratio"])
+                    row_d[pred] = f"{m:.3f} (CR {cr:.2f}x)"
+                else:
+                    row_d[pred] = "—"
+            dis_rows.append(row_d)
+        if dis_rows:
+            d_df = pd.DataFrame(dis_rows)
+            md_lines.append(f"## {alg_label} Breakdown by Disaster Regime\n")
+            d_cols = list(d_df.columns)
+            md_lines.append(_df_to_markdown_table(d_df, d_cols, d_cols))
+
+    # Append classical baselines reference if evaluated in any predictor run
+    base_inst = all_inst[
+        ~all_inst["algorithm"].isin(["SEVAC", "MARVEL", "MARVEL_Agent1"])
+    ]
+    if not base_inst.empty:
+        first_pred = str(base_inst["predictor"].iloc[0])
+        b_slice = base_inst[base_inst["predictor"] == first_pred]
+        b_rows = []
+        for alg in [a for a in ALGORITHM_ORDER if a in set(b_slice["algorithm"])]:
+            cell = b_slice[b_slice["algorithm"] == alg]
+            m, s = _mean_std(cell["sota_success"])
+            cr_m, cr_s = _mean_std(cell["competitive_ratio"])
+            lat_m, _ = _mean_std(cell["decision_latency_ms"])
+            b_rows.append({
+                "Baseline": alg,
+                "SOTA Prob (Mean ± Std)": _fmt_pm(m, s, 3),
+                "Competitive Ratio": _fmt_pm(cr_m, cr_s, 3),
+                "Online Latency (ms)": f"{lat_m:.4f}",
+            })
+        if b_rows:
+            b_df = pd.DataFrame(b_rows)
+            md_lines.append("## Reference Classical CTP & SOTA Baselines (Same Frozen Scenarios)\n")
+            b_cols = list(b_df.columns)
+            md_lines.append(_df_to_markdown_table(b_df, b_cols, b_cols))
+
+    report_path = os.path.join(base_results_dir, "predictor_comparison.md")
+    with open(report_path, "w", encoding="utf-8") as rf:
+        rf.write("\n".join(md_lines))
+
+    return {
+        "report_path": report_path,
+        "csv_path": csv_out,
+        "json_path": json_out,
+        "summary_df": summary_df,
     }

@@ -92,6 +92,32 @@ def compute_graph_entropy(
     return float(-num_unobserved_directed_edges * prior_prob * math.log(prior_prob))
 
 
+def compute_dynamic_adj_entropy(
+    adj_matrix,
+    edge_index_pairs: Iterable[Tuple[int, int]],
+) -> float:
+    """
+    Computes Shannon / MARVEL graph entropy over dynamic edge traversal probabilities
+    `p_e = adj_matrix[u_idx, v_idx] in [0, 1]`:
+        H(G) = -sum_{e in E} p_e * ln(p_e)
+    Observed edges have `p_e in {0.0, 1.0}` contributing `0.0`, while unobserved edges
+    with static prior `p_0` or predictor-updated `1 - q_hat_e in [eps, 1 - eps]`
+    contribute `-p_e * ln(p_e) > 0`. When all unobserved edges equal `p_0`, this
+    reduces identically to `compute_graph_entropy(|E_unobs|, p_0)`.
+    """
+    if hasattr(adj_matrix, "detach"):
+        arr = adj_matrix.detach().cpu().numpy()
+    else:
+        arr = np.asarray(adj_matrix, dtype=np.float64)
+
+    total_h = 0.0
+    for ui, vi in edge_index_pairs:
+        p = float(arr[ui, vi])
+        if 1e-12 < p < 1.0 - 1e-12:
+            total_h -= p * math.log(p)
+    return float(total_h)
+
+
 def apply_realization_to_sevac_digraph(
     G_base: nx.DiGraph,
     blocked_edges: Iterable[Tuple[int, int]],

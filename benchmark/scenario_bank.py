@@ -405,6 +405,68 @@ def _draw_solvable_gp_realization(
     }
 
 
+def reconstruct_realization_gp_probs(
+    G_dir: nx.DiGraph,
+    disaster_type: str,
+    od_pairs: Sequence[Sequence[int]],
+    realization: Dict[str, Any],
+) -> Dict[Tuple[int, int], float]:
+    """
+    Deterministically reconstructs the exact simulator GP blockage probability field
+    `q_e^GP` for any frozen training or test realization `(G_dir, disaster_type, seed)`
+    without mutating `G_dir` or swelling scenario JSON files.
+    """
+    if "edge_gp_probs" in realization and realization["edge_gp_probs"]:
+        out: Dict[Tuple[int, int], float] = {}
+        for k, val in realization["edge_gp_probs"].items():
+            if isinstance(k, str) and "->" in k:
+                u_s, v_s = k.split("->", 1)
+                out[(int(u_s), int(v_s))] = float(val)
+        if out:
+            return out
+
+    G_sp = nx.Graph()
+    for n, attr in G_dir.nodes(data=True):
+        G_sp.add_node(int(n), **dict(attr))
+    for u, v, d in G_dir.edges(data=True):
+        if G_sp.has_edge(int(u), int(v)):
+            G_sp[int(u)][int(v)]["weight"] = 0.5 * (
+                float(G_sp[int(u)][int(v)]["weight"]) + float(d["weight"])
+            )
+        else:
+            G_sp.add_edge(int(u), int(v), weight=float(d["weight"]))
+
+    pairs_clean = [(int(o), int(d)) for o, d in od_pairs]
+    G_sp.graph["od_pairs"] = list(pairs_clean)
+    G_sp.graph["origin"] = int(pairs_clean[0][0])
+    G_sp.graph["destination"] = int(pairs_clean[0][1])
+
+    r_seed = int(realization["seed"])
+    boundaries = ("right", "left", "top", "bottom")
+    boundary_choice = str(realization.get("boundary", boundaries[r_seed % len(boundaries)]))
+    num_epi = int(realization.get("num_epicenters", 1 if (r_seed % 2 == 0) else 2))
+
+    G_sp, _ = set_disaster_type(
+        G_sp,
+        disaster_type=disaster_type,
+        num_epicenters=num_epi,
+        boundary=boundary_choice,
+        seed=r_seed,
+    )
+
+    undir_probs: Dict[Tuple[int, int], float] = {}
+    for u, v, d in G_sp.edges(data=True):
+        ckey = (min(int(u), int(v)), max(int(u), int(v)))
+        undir_probs[ckey] = float(d.get("blockage_prob", 0.0))
+
+    dir_probs: Dict[Tuple[int, int], float] = {}
+    for u, v in G_dir.edges():
+        ui, vi = int(u), int(v)
+        ckey = (min(ui, vi), max(ui, vi))
+        dir_probs[(ui, vi)] = float(undir_probs.get(ckey, 0.0))
+    return dir_probs
+
+
 def _export_graph_csv_for_marvel_and_sevac(
     G_dir: nx.DiGraph,
     csv_path: str,

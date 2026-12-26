@@ -421,6 +421,16 @@ def _plan_rao_star_path(
     trav_mat = np.zeros((n_sub, n_sub), dtype=np.float64)
 
     G_sub = G_belief.subgraph(sub_nodes)
+    if curr not in G_sub or dest not in G_sub or not nx.has_path(G_sub, curr, dest):
+        def _rao_entropic_weight_direct(u: int, v: int, d: dict) -> float:
+            mu = float(d["weight"])
+            sig = float(d.get("sigma", 0.15 * mu))
+            p_uv = 1.0 if (int(u), int(v)) in observed_open else float(prior_prob)
+            risk_penalty = 0.5 * 2.0 * (sig * sig) - math.log(max(0.05, p_uv)) * 0.25 * mu
+            return mu + risk_penalty
+
+        return [int(x) for x in nx.dijkstra_path(G_belief, curr, dest, weight=_rao_entropic_weight_direct)]
+
     d_to_dest = nx.single_source_dijkstra_path_length(
         G_sub.reverse(copy=False), dest, weight="weight"
     )
@@ -440,15 +450,23 @@ def _plan_rao_star_path(
 
     orig_heuristic = rao_mod.heuristic_function
     expansions = {"cnt": 0}
+    ao_deadline = time.perf_counter() + 0.15
 
     def _fast_h(node_id: int, _mu_g: np.ndarray, _dest_id: int) -> float:
         expansions["cnt"] += 1
-        if expansions["cnt"] > 60:
+        if expansions["cnt"] > 60 or time.perf_counter() > ao_deadline:
             raise _AOBudgetStop()
         return float(h_table[int(node_id)])
 
+    def _ao_timeout_trace(frame, event, arg):
+        if event == "line" and time.perf_counter() > ao_deadline:
+            raise _AOBudgetStop()
+        return _ao_timeout_trace
+
     rao_mod.heuristic_function = _fast_h
+    prev_trace = sys.gettrace()
     try:
+        sys.settrace(_ao_timeout_trace)
         path = rao_mod.RAO_star(
             mu_mat,
             sig_mat,
@@ -461,6 +479,7 @@ def _plan_rao_star_path(
     except BaseException:
         path = []
     finally:
+        sys.settrace(prev_trace)
         rao_mod.heuristic_function = orig_heuristic
 
     if len(path) >= 2 and path[-1] == dest:

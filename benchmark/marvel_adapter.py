@@ -38,10 +38,12 @@ from Env_724 import Env as BaseMarvelEnv  # noqa: E402
 from GAT_zzt_725 import GAT  # noqa: E402
 
 from benchmark.rollout_utils import (  # noqa: E402
+    compute_dynamic_adj_entropy,
     compute_graph_entropy,
     compute_rollout_oracle_cost,
     sample_truncated_edge_times,
 )
+from benchmark.scenario_bank import reconstruct_realization_gp_probs  # noqa: E402
 
 
 def _scaled_node2vec_params(num_nodes: int) -> Tuple[int, int, int]:
@@ -77,10 +79,19 @@ class GPDisasterMarvelEnv(BaseMarvelEnv):
         robots: List[Dict[str, Any]],
         device: torch.device,
         static_prior_prob: float = 0.85,
+        predictor: Any = None,
+        k_hop: int = 2,
+        disaster_type: Optional[str] = None,
+        belief_eps: float = 1e-3,
     ):
         self.device = device
         self.robots = robots
         self.static_prior_prob = float(static_prior_prob)
+        self.G_dir = G_dir
+        self.predictor = predictor
+        self.k_hop = max(1, int(k_hop))
+        self.disaster_type = disaster_type
+        self.belief_eps = float(belief_eps)
         for robot in self.robots:
             robot["time_spent"] = torch.tensor(
                 float(robot["time_spent"]), dtype=torch.float32, device=self.device
@@ -128,10 +139,60 @@ class GPDisasterMarvelEnv(BaseMarvelEnv):
         self.active_blocked_set: Set[Tuple[int, int]] = set()
         self.observed_directed_edges: Set[Tuple[int, int]] = set()
         self.observed_blocked_edges: Set[Tuple[int, int]] = set()
+        self.edge_status_dict: Dict[Tuple[int, int], int] = {}
+        self.discovered_blockage_nodes: Set[int] = set()
+        self.mapped_directed_edge_indices: List[Tuple[int, int]] = [
+            (self.node_mapping[int(u)], self.node_mapping[int(v)])
+            for u, v in self.node2vec.G.edges()
+        ]
         self.embedding_cache: Dict[frozenset, torch.Tensor] = {
             frozenset(): self.original_node_features.detach().clone()
         }
         self.total_directed_edges: int = self.node2vec.G.number_of_edges()
+
+    def _compute_current_entropy(self) -> float:
+        if self.predictor is not None:
+            return compute_dynamic_adj_entropy(
+                self.adj_matrix, self.mapped_directed_edge_indices
+            )
+        unobs = self.total_directed_edges - len(self.observed_directed_edges)
+        return compute_graph_entropy(unobs, self.static_prior_prob)
+
+    def _apply_local_predictor_belief_update(self) -> None:
+        """
+        Updates MARVEL's shared local belief matrix `adj_matrix` strictly on unobserved
+        edges within `k_hop` of active robot intersections and discovered blockage endpoints
+        (`1 - q_hat_e` clamped to `[eps, 1 - eps]`), leaving far-field unobserved edges at
+        `static_prior_prob` (`p_0`) and directly observed edges strictly in `{0.0, 1.0}`.
+        """
+        if self.predictor is None:
+            return
+
+        anchor_nodes: Set[int] = {
+            int(r["current_node"]) for r in self.robots
+        } | set(self.discovered_blockage_nodes)
+        if not anchor_nodes:
+            return
+
+        q_hat = self.predictor.predict_local_subgraph(
+            nx_graph=self.G_dir,
+            edge_status_dict=self.edge_status_dict,
+            anchor_nodes=anchor_nodes,
+            k_hop=self.k_hop,
+            disaster_type=self.disaster_type,
+        )
+        if not q_hat:
+            return
+
+        eps = self.belief_eps
+        lo, hi = eps, 1.0 - eps
+        for (u, v), q_val in q_hat.items():
+            ui, vi = int(u), int(v)
+            if (ui, vi) in self.observed_directed_edges:
+                continue
+            if ui in self.node_mapping and vi in self.node_mapping:
+                p_pass = float(min(hi, max(lo, 1.0 - float(q_val))))
+                self.adj_matrix[self.node_mapping[ui], self.node_mapping[vi]] = p_pass
 
     def _get_or_compute_node_features(self, model_path: str, emb_size: int) -> torch.Tensor:
         """
@@ -163,6 +224,11 @@ class GPDisasterMarvelEnv(BaseMarvelEnv):
         self.active_blocked_set = {(int(u), int(v)) for u, v in blocked_edges}
         self.observed_directed_edges = set()
         self.observed_blocked_edges = set()
+        if self.predictor is not None:
+            self.edge_status_dict = {}
+            self.discovered_blockage_nodes = set()
+            if hasattr(self.predictor, "reset_episode_cache"):
+                self.predictor.reset_episode_cache()
         self.adj_matrix = self.initial_adj_matrix.detach().clone().to(self.device)
         self.node_features = self.original_node_features.detach().clone().to(self.device)
         self.new_node_features = self.node_features.detach().clone().to(self.device)
@@ -173,20 +239,27 @@ class GPDisasterMarvelEnv(BaseMarvelEnv):
             start_n = int(robot["start_node"])
             robot["current_node"] = start_n
             robot["time_spent"] = torch.tensor(0.0, dtype=torch.float32, device=self.device)
-            _, newly_blk = self.reveal_incident_edges(start_n)
+            _, newly_blk = self.reveal_incident_edges(start_n, trigger_predictor=False)
             self.visited_nodes.add(start_n)
             if newly_blk:
                 any_blocked_at_spawn = True
+
+        if self.predictor is not None:
+            self._apply_local_predictor_belief_update()
 
         if any_blocked_at_spawn:
             self.node_features = self._get_or_compute_node_features(model_path, emb_size)
             self.new_node_features = self.node_features.clone()
 
         unobs = self.total_directed_edges - len(self.observed_directed_edges)
-        h_start = compute_graph_entropy(unobs, self.static_prior_prob)
+        h_start = self._compute_current_entropy()
         return h_start, unobs
 
-    def reveal_incident_edges(self, node_id: int) -> Tuple[float, bool]:
+    def reveal_incident_edges(
+        self,
+        node_id: int,
+        trigger_predictor: bool = True,
+    ) -> Tuple[float, bool]:
         """
         Reveals the realized open/blocked status of all edges incident to `node_id`
         in the fleet's shared belief matrix `adj_matrix` (broadcast instantaneously
@@ -197,6 +270,7 @@ class GPDisasterMarvelEnv(BaseMarvelEnv):
         u_idx = self.node_mapping[u]
         newly_observed = 0
         discovered_blocked = False
+        h_before = self._compute_current_entropy() if self.predictor is not None else 0.0
 
         for _, v in self.node2vec.G.out_edges(u):
             v_int = int(v)
@@ -207,9 +281,14 @@ class GPDisasterMarvelEnv(BaseMarvelEnv):
                 self.adj_matrix[u_idx, v_idx] = new_val
                 self.observed_directed_edges.add((u, v_int))
                 newly_observed += 1
+                if self.predictor is not None:
+                    self.edge_status_dict[(u, v_int)] = 1 if is_blk else 0
                 if is_blk:
                     discovered_blocked = True
                     self.observed_blocked_edges.add((u, v_int))
+                    if self.predictor is not None:
+                        self.discovered_blockage_nodes.add(u)
+                        self.discovered_blockage_nodes.add(v_int)
 
             # Physical road blockages on bidirectional segments are observed symmetrically
             if self.node2vec.G.has_edge(v_int, u) and (v_int, u) not in self.observed_directed_edges:
@@ -217,11 +296,22 @@ class GPDisasterMarvelEnv(BaseMarvelEnv):
                 self.adj_matrix[v_idx, u_idx] = 0.0 if is_rev_blk else 1.0
                 self.observed_directed_edges.add((v_int, u))
                 newly_observed += 1
+                if self.predictor is not None:
+                    self.edge_status_dict[(v_int, u)] = 1 if is_rev_blk else 0
                 if is_rev_blk:
                     discovered_blocked = True
                     self.observed_blocked_edges.add((v_int, u))
+                    if self.predictor is not None:
+                        self.discovered_blockage_nodes.add(u)
+                        self.discovered_blockage_nodes.add(v_int)
 
-        delta_h = compute_graph_entropy(newly_observed, self.static_prior_prob)
+        if self.predictor is not None:
+            if trigger_predictor and newly_observed > 0:
+                self._apply_local_predictor_belief_update()
+            h_after = self._compute_current_entropy()
+            delta_h = max(0.0, h_before - h_after)
+        else:
+            delta_h = compute_graph_entropy(newly_observed, self.static_prior_prob)
         return delta_h, discovered_blocked
 
     def _fast_expert_action(self, robot: Dict[str, Any]) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -284,13 +374,23 @@ class GPDisasterMarvelEnv(BaseMarvelEnv):
             cand_idx = int(cand_idx_t.item())
             cand_node = self.idx_to_node[cand_idx]
 
-            # Expected entropy reduction bonus (-sum p_0 log p_0 > 0) for visiting `cand_node`
-            unobs_at_cand = 0
-            if cand_node not in self.visited_nodes:
-                for _, nbr in self.node2vec.G.out_edges(cand_node):
-                    if (cand_node, int(nbr)) not in self.observed_directed_edges:
-                        unobs_at_cand += 1
-            entropy_bonus = compute_graph_entropy(unobs_at_cand, self.static_prior_prob)
+            # Expected entropy reduction bonus (-sum p_e log p_e > 0) for visiting `cand_node`
+            if self.predictor is not None:
+                entropy_bonus = 0.0
+                if cand_node not in self.visited_nodes:
+                    for _, nbr in self.node2vec.G.out_edges(cand_node):
+                        nbr_int = int(nbr)
+                        if (cand_node, nbr_int) not in self.observed_directed_edges:
+                            p_uv = float(adj_cpu[cand_idx, self.node_mapping[nbr_int]])
+                            if 1e-12 < p_uv < 1.0 - 1e-12:
+                                entropy_bonus -= p_uv * math.log(p_uv)
+            else:
+                unobs_at_cand = 0
+                if cand_node not in self.visited_nodes:
+                    for _, nbr in self.node2vec.G.out_edges(cand_node):
+                        if (cand_node, int(nbr)) not in self.observed_directed_edges:
+                            unobs_at_cand += 1
+                entropy_bonus = compute_graph_entropy(unobs_at_cand, self.static_prior_prob)
 
             step_mu = float(self.mean_edge_weights[(current_node, cand_node)][0].item())
             new_spent = float(robot["time_spent"].item()) + step_mu
@@ -363,7 +463,12 @@ class GPDisasterMarvelEnv(BaseMarvelEnv):
                 next_node = self.idx_to_node[next_node_idx]
             else:
                 optimizer.zero_grad()
-                edge_index = torch.stack(torch.where(self.adj_matrix == 1.0)).to(self.device)
+                if self.predictor is not None:
+                    # Pass currently traversable belief subgraph (adj_matrix > 0) into GAT,
+                    # consistent with GAT._ensure_edge_index(adj > 0) and Node2Vec(adj > 0)
+                    edge_index = torch.stack(torch.where(self.adj_matrix > 0.0)).to(self.device)
+                else:
+                    edge_index = torch.stack(torch.where(self.adj_matrix == 1.0)).to(self.device)
                 current_node_indices = torch.tensor(
                     [from_idx], dtype=torch.long, device=self.device
                 )
@@ -428,6 +533,8 @@ def train_marvel_on_pair(
     priority_weights: Tuple[float, float] = (0.7, 0.3),
     device: Optional[torch.device] = None,
     seed: int = 2026,
+    predictor: Any = None,
+    k_hop: int = 2,
 ) -> Dict[str, Any]:
     """
     Trains a standalone MARVEL GAT policy network (`K=2` agents) on a single
@@ -493,6 +600,9 @@ def train_marvel_on_pair(
         robots=robots,
         device=device,
         static_prior_prob=prior_prob,
+        predictor=predictor,
+        k_hop=k_hop,
+        disaster_type=disaster_type,
     )
 
     in_channels = emb_size + 40
@@ -527,6 +637,16 @@ def train_marvel_on_pair(
     for ep in range(num_episodes):
         ep_t0 = time.perf_counter()
         tr_real = train_reals[ep % len(train_reals)]
+        if predictor is not None and getattr(predictor, "name", None) == "gp_oracle":
+            gp_map = reconstruct_realization_gp_probs(
+                G_dir=G_dir,
+                disaster_type=disaster_type,
+                od_pairs=od_pairs,
+                realization=tr_real,
+            )
+            predictor.set_oracle_gp_probs(
+                gp_map, realization_id=f"{network_name}_{disaster_type}_train_{tr_real['seed']}"
+            )
         tf = budget_factors[ep % len(budget_factors)]
         env.robots[0]["max_time"] = tf * let_costs[0]
         env.robots[1]["max_time"] = sec_factor * let_costs[1]
@@ -569,11 +689,13 @@ def train_marvel_on_pair(
             recent_team_sota.pop(0)
         window_sota = float(np.mean(recent_team_sota))
 
-        if ep >= max(4, num_episodes // 4) and window_sota >= best_window_sota:
+        warmup_ep = min(num_episodes - 1, max(1, num_episodes // 4))
+        if ep >= warmup_ep and window_sota >= best_window_sota:
             best_window_sota = window_sota
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
         training_curve.append({
+            "predictor": getattr(predictor, "name", "none") if predictor is not None else "none",
             "algorithm": "MARVEL",
             "network_name": network_name,
             "topology_group": topology_group,
@@ -604,6 +726,103 @@ def train_marvel_on_pair(
         "checkpoint_path": ckpt_path,
         "train_wall_time_sec": float(train_wall_sec),
         "training_curve": training_curve,
+    }
+
+
+def load_marvel_checkpoint_for_eval(
+    G_dir: nx.DiGraph,
+    graph_csv_path: str,
+    scen_bundle: Dict[str, Any],
+    checkpoint_dir: str,
+    emb_size: int = 128,
+    priority_weights: Tuple[float, float] = (0.7, 0.3),
+    device: Optional[torch.device] = None,
+    predictor: Any = None,
+    k_hop: int = 2,
+) -> Dict[str, Any]:
+    """
+    Reconstructs `GPDisasterMarvelEnv` and loads a saved MARVEL `GAT` checkpoint from
+    `checkpoint_dir` for `--mode eval`.
+    """
+    if device is None:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    network_name = scen_bundle["network_name"]
+    disaster_type = scen_bundle["disaster_type"]
+    od_pairs = scen_bundle["marvel_od_pairs"]
+    let_costs = [float(c) for c in scen_bundle["let_costs"]]
+    sec_factor = float(scen_bundle["marvel_secondary_budget_factor"])
+    prior_prob = float(scen_bundle["static_prior_prob"])
+
+    lam1, lam2 = float(priority_weights[0]), float(priority_weights[1])
+    lam_sum = max(1e-8, lam1 + lam2)
+    lam1, lam2 = lam1 / lam_sum, lam2 / lam_sum
+
+    if (emb_size + 40) % 6 != 0:
+        emb_size = int(math.ceil((emb_size + 40) / 6.0) * 6 - 40)
+
+    ckpt_path = os.path.join(checkpoint_dir, f"marvel_{network_name}__{disaster_type}.pth")
+    robots = [
+        {
+            "robot_num": 1,
+            "importance": lam1,
+            "max_time": 1.0 * let_costs[0],
+            "time_spent": 0.0,
+            "start_node": int(od_pairs[0][0]),
+            "goal_node": int(od_pairs[0][1]),
+            "current_node": int(od_pairs[0][0]),
+            "next_node": None,
+        },
+        {
+            "robot_num": 2,
+            "importance": lam2,
+            "max_time": sec_factor * let_costs[1],
+            "time_spent": 0.0,
+            "start_node": int(od_pairs[1][0]),
+            "goal_node": int(od_pairs[1][1]),
+            "current_node": int(od_pairs[1][0]),
+            "next_node": None,
+        },
+    ]
+
+    env = GPDisasterMarvelEnv(
+        graph_csv_path=graph_csv_path,
+        G_dir=G_dir,
+        model_path=ckpt_path,
+        emb_size=emb_size,
+        robots=robots,
+        device=device,
+        static_prior_prob=prior_prob,
+        predictor=predictor,
+        k_hop=k_hop,
+        disaster_type=disaster_type,
+    )
+
+    in_channels = emb_size + 40
+    hidden_channels = 2 * in_channels
+    model = GAT(
+        data_name=network_name,
+        learning_rate=1e-3,
+        in_channels=in_channels,
+        hidden_channels=hidden_channels,
+        out_channels=1,
+        heads=6,
+        use_wandb=False,
+    ).to(device)
+
+    if os.path.exists(ckpt_path):
+        state_dict = torch.load(ckpt_path, map_location=device, weights_only=False)
+        model.load_state_dict(state_dict)
+    model.eval()
+
+    return {
+        "model": model,
+        "env": env,
+        "emb_size": emb_size,
+        "priority_weights": (lam1, lam2),
+        "checkpoint_path": ckpt_path,
+        "train_wall_time_sec": 0.0,
+        "training_curve": [],
     }
 
 
@@ -664,7 +883,10 @@ def _rollout_marvel_test_instance(
                 next_node = env.idx_to_node[chosen_idx]
             else:
                 env.update_node_features(r_num, curr_node, goal_node)
-                edge_index = torch.stack(torch.where(env.adj_matrix == 1.0)).to(env.device)
+                if env.predictor is not None:
+                    edge_index = torch.stack(torch.where(env.adj_matrix > 0.0)).to(env.device)
+                else:
+                    edge_index = torch.stack(torch.where(env.adj_matrix == 1.0)).to(env.device)
                 current_node_indices = torch.tensor(
                     [curr_idx], dtype=torch.long, device=env.device
                 )
@@ -716,8 +938,11 @@ def _rollout_marvel_test_instance(
         if not progressed:
             break
 
-    unobs_end = env.total_directed_edges - len(env.observed_directed_edges)
-    h_end = compute_graph_entropy(unobs_end, env.static_prior_prob)
+    if env.predictor is not None:
+        h_end = env._compute_current_entropy()
+    else:
+        unobs_end = env.total_directed_edges - len(env.observed_directed_edges)
+        h_end = compute_graph_entropy(unobs_end, env.static_prior_prob)
     delta_h = max(0.0, h_start - h_end)
 
     r1_goal = int(int(env.robots[0]["current_node"]) == int(env.robots[0]["goal_node"]))
@@ -789,6 +1014,16 @@ def evaluate_marvel_on_pair(
     for inst in scen_bundle["test_instances"]:
         inst_id = inst["instance_id"]
         inst_seed = int(inst["seed"])
+        if env.predictor is not None and getattr(env.predictor, "name", None) == "gp_oracle":
+            gp_map = reconstruct_realization_gp_probs(
+                G_dir=G_dir,
+                disaster_type=disaster_type,
+                od_pairs=od_pairs,
+                realization=inst,
+            )
+            env.predictor.set_oracle_gp_probs(
+                gp_map, realization_id=inst_id
+            )
         rollout_base_seed = int(inst["rollout_base_seed"])
         blocked_set = {(int(u), int(v)) for u, v in inst["blocked_edges"]}
         rollout_edge_times = [
@@ -826,6 +1061,7 @@ def evaluate_marvel_on_pair(
                 comp_ratio_fleet = max(1.0, float(res["fleet_travel_cost"] / (ora_c1 + ora_c2)))
 
                 rollout_rows.append({
+                    "predictor": getattr(env.predictor, "name", "none") if env.predictor is not None else "none",
                     "algorithm": "MARVEL",
                     "algorithm_family": "DRL_MultiAgent",
                     "network_name": network_name,
