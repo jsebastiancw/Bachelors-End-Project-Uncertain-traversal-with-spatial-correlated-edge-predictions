@@ -314,7 +314,9 @@ class GPDisasterMarvelEnv(BaseMarvelEnv):
             delta_h = compute_graph_entropy(newly_observed, self.static_prior_prob)
         return delta_h, discovered_blocked
 
-    def _fast_expert_action(self, robot: Dict[str, Any]) -> Tuple[torch.Tensor, torch.Tensor]:
+    def _fast_expert_action(
+        self, robot: Dict[str, Any]
+    ) -> Tuple[Optional[torch.Tensor], torch.Tensor]:
         """
         Computes MARVEL's exact online expert target `argmax (sum_i lambda_i P_i - H)`
         using only the fleet's current shared belief `adj_matrix` (NEVER peeking at
@@ -328,8 +330,7 @@ class GPDisasterMarvelEnv(BaseMarvelEnv):
         valid_mask = self.adj_matrix[curr_idx] == 1.0
         next_nodes = torch.where(valid_mask)[0]
         if len(next_nodes) == 0:
-            t_idx = torch.tensor(curr_idx, dtype=torch.long, device=self.device)
-            return t_idx, t_idx.unsqueeze(0)
+            return None, next_nodes
         if len(next_nodes) == 1:
             return next_nodes[0], next_nodes
 
