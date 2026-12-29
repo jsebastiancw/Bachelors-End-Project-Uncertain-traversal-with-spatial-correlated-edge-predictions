@@ -13,6 +13,7 @@ without editing any file inside `marvel_modernized/`.
 
 from __future__ import annotations
 
+from collections import deque
 import math
 import os
 import random
@@ -83,6 +84,7 @@ class GPDisasterMarvelEnv(BaseMarvelEnv):
         k_hop: int = 2,
         disaster_type: Optional[str] = None,
         belief_eps: float = 1e-3,
+        pred_block_threshold: float = 0.70,
     ):
         self.device = device
         self.robots = robots
@@ -92,6 +94,7 @@ class GPDisasterMarvelEnv(BaseMarvelEnv):
         self.k_hop = max(1, int(k_hop))
         self.disaster_type = disaster_type
         self.belief_eps = float(belief_eps)
+        self.pred_block_threshold = float(pred_block_threshold)
         for robot in self.robots:
             robot["time_spent"] = torch.tensor(
                 float(robot["time_spent"]), dtype=torch.float32, device=self.device
@@ -247,10 +250,6 @@ class GPDisasterMarvelEnv(BaseMarvelEnv):
         if self.predictor is not None:
             self._apply_local_predictor_belief_update()
 
-        if any_blocked_at_spawn:
-            self.node_features = self._get_or_compute_node_features(model_path, emb_size)
-            self.new_node_features = self.node_features.clone()
-
         unobs = self.total_directed_edges - len(self.observed_directed_edges)
         h_start = self._compute_current_entropy()
         return h_start, unobs
@@ -314,6 +313,42 @@ class GPDisasterMarvelEnv(BaseMarvelEnv):
             delta_h = compute_graph_entropy(newly_observed, self.static_prior_prob)
         return delta_h, discovered_blocked
 
+    def _build_gat_edge_index(self) -> Tuple[torch.Tensor, int]:
+        """
+        Constructs the GAT's `edge_index` from `self.adj_matrix` and returns
+        `(edge_index, num_provisionally_pruned_edges)`.
+        When `self.predictor is not None`, provisionally prunes unobserved edges with
+        predicted blockage `q_hat >= pred_block_threshold` (i.e. passability
+        `adj_matrix <= 1.0 - pred_block_threshold`) while always keeping physically
+        observed open edges (`adj_matrix == 1.0`).
+        """
+        pos_mask = self.adj_matrix > 0.0
+        if self.predictor is None:
+            return torch.stack(torch.where(pos_mask)).to(self.device), 0
+
+        pass_thresh = 1.0 - self.pred_block_threshold
+        kept_mask = (self.adj_matrix == 1.0) | (self.adj_matrix > pass_thresh)
+        pruned_count = int((pos_mask & ~kept_mask).sum().item())
+        if not bool(kept_mask.any().item()):
+            return torch.stack(torch.where(pos_mask)).to(self.device), 0
+        return torch.stack(torch.where(kept_mask)).to(self.device), pruned_count
+
+    def _select_candidate_next_nodes(self, curr_idx: int) -> torch.Tensor:
+        """
+        Returns candidate neighbor indices from `curr_idx`.
+        Prefers physically open neighbors with `adj_matrix > (1.0 - pred_block_threshold)`
+        when `self.predictor is not None`, falling back to all physically open neighbors
+        (`adj_matrix == 1.0`) if all exceed the threshold.
+        """
+        phys_open_mask = self.adj_matrix[curr_idx] == 1.0
+        if self.predictor is not None:
+            pass_thresh = 1.0 - self.pred_block_threshold
+            preferred_mask = phys_open_mask & (self.adj_matrix[curr_idx] > pass_thresh)
+            preferred_nodes = torch.where(preferred_mask)[0]
+            if len(preferred_nodes) > 0:
+                return preferred_nodes
+        return torch.where(phys_open_mask)[0]
+
     def _fast_expert_action(
         self, robot: Dict[str, Any]
     ) -> Tuple[Optional[torch.Tensor], torch.Tensor]:
@@ -327,8 +362,7 @@ class GPDisasterMarvelEnv(BaseMarvelEnv):
         rob_num = int(robot["robot_num"])
         curr_idx = self.node_mapping[current_node]
 
-        valid_mask = self.adj_matrix[curr_idx] == 1.0
-        next_nodes = torch.where(valid_mask)[0]
+        next_nodes = self._select_candidate_next_nodes(curr_idx)
         if len(next_nodes) == 0:
             return None, next_nodes
         if len(next_nodes) == 1:
@@ -419,7 +453,7 @@ class GPDisasterMarvelEnv(BaseMarvelEnv):
                 except nx.NetworkXNoPath:
                     own_prob = 0.0
 
-            total_score = float(robot["importance"]) * own_prob + peer_prob_sum + entropy_bonus
+            total_score = float(robot["importance"]) * own_prob + peer_prob_sum + 0.05 * entropy_bonus
             scores.append(total_score)
 
         best_pos = int(np.argmax(scores))
@@ -428,21 +462,28 @@ class GPDisasterMarvelEnv(BaseMarvelEnv):
     def step_gp_episode(
         self,
         model: GAT,
-        optimizer: torch.optim.Optimizer,
         criterion: nn.Module,
-        emb_size: int,
-        model_path: str,
-    ) -> Tuple[bool, float, bool, float]:
+        teacher_forcing_prob: float = 0.0,
+        replay_buffer: Optional[deque] = None,
+    ) -> Tuple[bool, float, bool, float, int, int, int, int]:
         """
-        Executes one multi-agent training step using MARVEL's exact GAT forward pass,
-        expert cross-entropy update, and softmax action sampling.
-        Returns `(done, step_loss, ep_joint_success, step_delta_entropy)`.
+        Executes one multi-agent DAgger rollout step: collects expert-labeled transitions
+        into `replay_buffer`, tracks rollout CE loss, GAT expert-match accuracy, and
+        provisionally pruned edges, and selects either `_fast_expert_action` (with
+        probability `teacher_forcing_prob`) or the GAT's deterministic argmax otherwise.
+        Returns `(done, step_loss, ep_joint_success, step_delta_entropy,
+                  step_decisions, step_matches, step_pruned_sum, step_pruned_calls)`.
         """
         done = False
         ep_success = False
         step_loss = 0.0
         step_delta_h = 0.0
+        step_decisions = 0
+        step_matches = 0
+        step_pruned_sum = 0
+        step_pruned_calls = 0
 
+        model.eval()
         for robot in self.robots:
             if int(robot["current_node"]) == int(robot["goal_node"]):
                 continue
@@ -463,37 +504,44 @@ class GPDisasterMarvelEnv(BaseMarvelEnv):
                 next_node_idx = int(next_nodes[0].item())
                 next_node = self.idx_to_node[next_node_idx]
             else:
-                optimizer.zero_grad()
-                if self.predictor is not None:
-                    # Pass currently traversable belief subgraph (adj_matrix > 0) into GAT,
-                    # consistent with GAT._ensure_edge_index(adj > 0) and Node2Vec(adj > 0)
-                    edge_index = torch.stack(torch.where(self.adj_matrix > 0.0)).to(self.device)
-                else:
-                    edge_index = torch.stack(torch.where(self.adj_matrix == 1.0)).to(self.device)
+                # Pass currently believed-traversable subgraph into GAT (with provisional
+                # pruning of high-risk unobserved edges when predictor != None)
+                edge_index, pruned_cnt = self._build_gat_edge_index()
+                step_pruned_sum += pruned_cnt
+                step_pruned_calls += 1
                 current_node_indices = torch.tensor(
                     [from_idx], dtype=torch.long, device=self.device
                 )
 
-                output = model(self.node_features, edge_index, current_node_indices)
-                selected_values = output[next_nodes]
-                q_values_flattened = selected_values.view(1, -1)
+                opt_pos_tensor = (next_nodes == optimal_next_node).nonzero(as_tuple=True)[0]
+                opt_pos = int(opt_pos_tensor[0].item())
 
-                opt_pos = (next_nodes == optimal_next_node).nonzero(as_tuple=True)[0]
-                target_one_hot = torch.zeros(
-                    len(next_nodes), dtype=torch.float32, device=self.device
-                )
-                target_one_hot[opt_pos] = 1.0
-                target_one_hot = target_one_hot.view(1, -1)
-
-                loss = criterion(q_values_flattened, target_one_hot)
-                loss.backward()
-                optimizer.step()
-                step_loss += float(loss.detach().item())
+                if replay_buffer is not None:
+                    replay_buffer.append((
+                        self.node_features.detach().cpu().clone(),
+                        edge_index.detach().cpu().clone(),
+                        int(from_idx),
+                        next_nodes.detach().cpu().clone(),
+                        opt_pos,
+                    ))
 
                 with torch.no_grad():
-                    probs = F.softmax(selected_values.view(-1), dim=0)
-                    sampled_pos = int(torch.multinomial(probs, num_samples=1).item())
-                    next_node_idx = int(next_nodes[sampled_pos].item())
+                    output = model(self.node_features, edge_index, current_node_indices)
+                    selected_values = output[next_nodes]
+                    q_values_flattened = selected_values.view(1, -1)
+                    target_idx = torch.tensor([opt_pos], dtype=torch.long, device=self.device)
+                    loss_val = float(criterion(q_values_flattened, target_idx).item())
+                    step_loss += loss_val
+                    step_decisions += 1
+
+                    gat_best_pos = int(torch.argmax(selected_values.view(-1)).item())
+                    if gat_best_pos == opt_pos:
+                        step_matches += 1
+
+                    if random.random() < teacher_forcing_prob:
+                        next_node_idx = int(optimal_next_node.item())
+                    else:
+                        next_node_idx = int(next_nodes[gat_best_pos].item())
                     next_node = self.idx_to_node[next_node_idx]
 
             t_cost = self.sample_edge_cost(curr_node, next_node)
@@ -506,14 +554,9 @@ class GPDisasterMarvelEnv(BaseMarvelEnv):
                 break
 
             robot["current_node"] = next_node
-            delta_h, newly_blocked = self.reveal_incident_edges(next_node)
+            delta_h, _ = self.reveal_incident_edges(next_node)
             step_delta_h += delta_h
             self.visited_nodes.add(next_node)
-
-            # Recompute/fetch dynamic Skip-Gram embeddings whenever a blocked road is uncovered
-            if newly_blocked:
-                self.node_features = self._get_or_compute_node_features(model_path, emb_size)
-                self.new_node_features = self.node_features.clone()
 
         if all(int(r["current_node"]) == int(r["goal_node"]) for r in self.robots):
             ep_success = True
@@ -521,7 +564,16 @@ class GPDisasterMarvelEnv(BaseMarvelEnv):
         elif any(float(r["time_spent"].item()) > 1.6 * float(r["max_time"]) for r in self.robots):
             done = True
 
-        return done, step_loss, ep_success, step_delta_h
+        return (
+            done,
+            step_loss,
+            ep_success,
+            step_delta_h,
+            step_decisions,
+            step_matches,
+            step_pruned_sum,
+            step_pruned_calls,
+        )
 
 
 def train_marvel_on_pair(
@@ -536,6 +588,7 @@ def train_marvel_on_pair(
     seed: int = 2026,
     predictor: Any = None,
     k_hop: int = 2,
+    pred_block_threshold: float = 0.70,
 ) -> Dict[str, Any]:
     """
     Trains a standalone MARVEL GAT policy network (`K=2` agents) on a single
@@ -604,11 +657,12 @@ def train_marvel_on_pair(
         predictor=predictor,
         k_hop=k_hop,
         disaster_type=disaster_type,
+        pred_block_threshold=pred_block_threshold,
     )
 
     in_channels = emb_size + 40
     hidden_channels = 2 * in_channels
-    learning_rate = 1e-3 if num_episodes < 250 else 1e-4
+    learning_rate = 1e-3
 
     # Instantiate unmodified GAT from `marvel_modernized/MARVEL/GAT_zzt_725.py`
     model = GAT(
@@ -625,6 +679,11 @@ def train_marvel_on_pair(
     scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=100, gamma=0.99)
     criterion = nn.CrossEntropyLoss().to(device)
 
+    replay_buffer: deque = deque(maxlen=2000)
+    num_grad_steps_per_ep = 6
+    batch_size = 32
+    decay_eps = max(1, int(0.7 * num_episodes))
+
     max_ep_steps = max(45, min(200, G_dir.number_of_nodes() * 2))
     training_curve: List[Dict[str, Any]] = []
     recent_team_sota: List[float] = []
@@ -633,7 +692,6 @@ def train_marvel_on_pair(
     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
     t_start = time.perf_counter()
-    model.train()
 
     for ep in range(num_episodes):
         ep_t0 = time.perf_counter()
@@ -652,6 +710,12 @@ def train_marvel_on_pair(
         env.robots[0]["max_time"] = tf * let_costs[0]
         env.robots[1]["max_time"] = sec_factor * let_costs[1]
 
+        # DAgger scheduled teacher-forcing probability: linear decay 1.0 -> 0.1 over first 70%
+        if ep < decay_eps:
+            beta = 1.0 - 0.9 * (ep / float(decay_eps))
+        else:
+            beta = 0.1
+
         h_start, _ = env.set_disaster_realization(
             tr_real["blocked_edges"], emb_size=emb_size, model_path=ckpt_path
         )
@@ -659,21 +723,54 @@ def train_marvel_on_pair(
         done = False
         ep_loss = 0.0
         ep_delta_h = 0.0
+        ep_decisions = 0
+        ep_matches = 0
+        ep_pruned_sum = 0
+        ep_pruned_calls = 0
         steps = 0
 
         while not done and steps < max_ep_steps:
-            done, s_loss, _, s_dh = env.step_gp_episode(
+            done, s_loss, _, s_dh, s_dec, s_match, s_pruned_sum, s_pruned_calls = env.step_gp_episode(
                 model=model,
-                optimizer=optimizer,
                 criterion=criterion,
-                emb_size=emb_size,
-                model_path=ckpt_path,
+                teacher_forcing_prob=beta,
+                replay_buffer=replay_buffer,
             )
             ep_loss += s_loss
             ep_delta_h += s_dh
+            ep_decisions += s_dec
+            ep_matches += s_match
+            ep_pruned_sum += s_pruned_sum
+            ep_pruned_calls += s_pruned_calls
             steps += 1
 
+        # End-of-episode mini-batch CE updates from rolling replay buffer
+        if len(replay_buffer) > 0:
+            model.train()
+            buf_list = list(replay_buffer)
+            eff_bs = min(batch_size, len(buf_list))
+            for _ in range(num_grad_steps_per_ep):
+                batch = random.sample(buf_list, eff_bs)
+                optimizer.zero_grad()
+                batch_loss = torch.tensor(0.0, device=device)
+                for x_b, ei_b, from_idx_b, nn_b, opt_pos_b in batch:
+                    x_dev = x_b.to(device)
+                    ei_dev = ei_b.to(device)
+                    nn_dev = nn_b.to(device)
+                    c_idx = torch.tensor([from_idx_b], dtype=torch.long, device=device)
+                    out = model(x_dev, ei_dev, c_idx)
+                    logits = out[nn_dev].view(1, -1)
+                    tgt = torch.tensor([opt_pos_b], dtype=torch.long, device=device)
+                    batch_loss = batch_loss + criterion(logits, tgt)
+                (batch_loss / float(eff_bs)).backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                optimizer.step()
+
         scheduler.step()
+
+        mean_step_ce = ep_loss / float(max(1, ep_decisions))
+        expert_match_acc = ep_matches / float(max(1, ep_decisions))
+        ep_avg_pruned = ep_pruned_sum / float(max(1, ep_pruned_calls))
 
         p1_succ = float(
             int(env.robots[0]["current_node"]) == int(env.robots[0]["goal_node"])
@@ -690,7 +787,7 @@ def train_marvel_on_pair(
             recent_team_sota.pop(0)
         window_sota = float(np.mean(recent_team_sota))
 
-        warmup_ep = min(num_episodes - 1, max(1, num_episodes // 4))
+        warmup_ep = min(num_episodes - 1, decay_eps)
         if ep >= warmup_ep and window_sota >= best_window_sota:
             best_window_sota = window_sota
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
@@ -709,6 +806,9 @@ def train_marvel_on_pair(
             "window_sota_rate": round(window_sota, 4),
             "cumulative_sota_rate": round(cum_weighted_sota / float(ep + 1), 4),
             "total_loss": round(ep_loss, 5),
+            "mean_step_ce": round(mean_step_ce, 5),
+            "expert_match_acc": round(expert_match_acc, 4),
+            "avg_pruned_edges": round(ep_avg_pruned, 3),
             "entropy_start": round(h_start, 4),
             "delta_entropy": round(ep_delta_h, 4),
             "steps": steps,
@@ -740,6 +840,7 @@ def load_marvel_checkpoint_for_eval(
     device: Optional[torch.device] = None,
     predictor: Any = None,
     k_hop: int = 2,
+    pred_block_threshold: float = 0.70,
 ) -> Dict[str, Any]:
     """
     Reconstructs `GPDisasterMarvelEnv` and loads a saved MARVEL `GAT` checkpoint from
@@ -797,6 +898,7 @@ def load_marvel_checkpoint_for_eval(
         predictor=predictor,
         k_hop=k_hop,
         disaster_type=disaster_type,
+        pred_block_threshold=pred_block_threshold,
     )
 
     in_channels = emb_size + 40
@@ -851,13 +953,15 @@ def _rollout_marvel_test_instance(
     h_start, _ = env.set_disaster_realization(blocked_edges, emb_size=emb_size)
 
     prev_node: Dict[int, Optional[int]] = {1: None, 2: None}
-    traversed_since_obs: Dict[int, Set[Tuple[int, int]]] = {1: set(), 2: set()}
+    edge_visits: Dict[int, Dict[Tuple[int, int], int]] = {1: {}, 2: {}}
     time_spent = {1: 0.0, 2: 0.0}
     steps_per_agent = {1: 0, 2: 0}
 
     max_steps = max(60, min(300, env.num_nodes * 2))
     step_count = 0
     decision_time_ns = 0
+    pruned_edges_sum = 0
+    pruned_edges_calls = 0
 
     while (
         not all(int(r["current_node"]) == int(r["goal_node"]) for r in env.robots)
@@ -872,8 +976,7 @@ def _rollout_marvel_test_instance(
                 continue
 
             curr_idx = env.node_mapping[curr_node]
-            valid_mask = env.adj_matrix[curr_idx] == 1.0
-            next_nodes = torch.where(valid_mask)[0]
+            next_nodes = env._select_candidate_next_nodes(curr_idx)
 
             if len(next_nodes) == 0:
                 continue
@@ -884,30 +987,33 @@ def _rollout_marvel_test_instance(
                 next_node = env.idx_to_node[chosen_idx]
             else:
                 env.update_node_features(r_num, curr_node, goal_node)
-                if env.predictor is not None:
-                    edge_index = torch.stack(torch.where(env.adj_matrix > 0.0)).to(env.device)
-                else:
-                    edge_index = torch.stack(torch.where(env.adj_matrix == 1.0)).to(env.device)
+                edge_index, pruned_cnt = env._build_gat_edge_index()
+                pruned_edges_sum += pruned_cnt
+                pruned_edges_calls += 1
                 current_node_indices = torch.tensor(
                     [curr_idx], dtype=torch.long, device=env.device
                 )
                 with torch.no_grad():
                     output = model(env.node_features, edge_index, current_node_indices)
 
-                # Candidate filtering to prevent symmetric dot-product U-turns when open
-                # forward roads exist without overriding GAT's learned ranking
+                # Multi-node cycle prevention: restrict to minimum edge-visit candidates
+                # (excluding immediate U-turn when another min-visit candidate exists),
+                # then select GAT argmax within that subset.
                 cand_indices = [int(x.item()) for x in next_nodes]
-                non_uturn = [
+                r_visits = edge_visits[r_num]
+                min_visits = min(r_visits.get((curr_idx, ci), 0) for ci in cand_indices)
+                min_cands = [
                     ci for ci in cand_indices
-                    if env.idx_to_node[ci] != prev_node[r_num]
-                    and (curr_node, env.idx_to_node[ci]) not in traversed_since_obs[r_num]
+                    if r_visits.get((curr_idx, ci), 0) == min_visits
                 ]
-                if not non_uturn:
+                if len(min_cands) > 1:
                     non_uturn = [
-                        ci for ci in cand_indices
+                        ci for ci in min_cands
                         if env.idx_to_node[ci] != prev_node[r_num]
                     ]
-                active_cands = non_uturn if non_uturn else cand_indices
+                    active_cands = non_uturn if non_uturn else min_cands
+                else:
+                    active_cands = min_cands
                 cand_tensor = torch.tensor(active_cands, dtype=torch.long, device=env.device)
                 cand_scores = output[cand_tensor]
                 best_pos = int(torch.argmax(cand_scores).item())
@@ -920,20 +1026,16 @@ def _rollout_marvel_test_instance(
             robot["time_spent"] = torch.tensor(
                 time_spent[r_num], dtype=torch.float32, device=env.device
             )
-            traversed_since_obs[r_num].add((curr_node, next_node))
+            edge_visits[r_num][(curr_idx, chosen_idx)] = (
+                edge_visits[r_num].get((curr_idx, chosen_idx), 0) + 1
+            )
             prev_node[r_num] = curr_node
             robot["current_node"] = next_node
             steps_per_agent[r_num] += 1
             progressed = True
 
-            _, newly_blocked = env.reveal_incident_edges(next_node)
+            env.reveal_incident_edges(next_node)
             env.visited_nodes.add(next_node)
-            if newly_blocked:
-                # Reset loop memory across fleet since map topology knowledge just changed
-                traversed_since_obs[1].clear()
-                traversed_since_obs[2].clear()
-                env.node_features = env._get_or_compute_node_features("", emb_size)
-                env.new_node_features = env.node_features.clone()
 
         step_count += 1
         if not progressed:
@@ -978,6 +1080,7 @@ def _rollout_marvel_test_instance(
         "agent1_steps": int(steps_per_agent[1]),
         "decision_latency_ms": float(decision_time_ns / 1e6),
         "latency_per_step_ms": float((decision_time_ns / 1e6) / total_decisions),
+        "avg_pruned_edges": float(pruned_edges_sum / max(1, pruned_edges_calls)),
     }
 
 
@@ -1103,6 +1206,7 @@ def evaluate_marvel_on_pair(
                     "entropy_start": round(res["entropy_start"], 5),
                     "entropy_end": round(res["entropy_end"], 5),
                     "delta_entropy": round(res["delta_entropy"], 5),
+                    "avg_pruned_edges": round(res["avg_pruned_edges"], 3),
                 })
 
     return rollout_rows
